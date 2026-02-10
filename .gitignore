@@ -1,0 +1,9 @@
+# Ignore large files and temporary data
+*.db
+*.db-journal
+csv_exports/
+extraction_progress.json
+__pycache__/
+*.pyc
+.DS_Store
+*.png

@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""
+Smart Dune Analytics Data Extractor
+Optimized for free API tier - uses credits efficiently and can resume interrupted extractions.
+"""
+
+import requests
+import sqlite3
+import json
+import time
+from datetime import datetime
+from typing import Dict, List, Any, Optional
+import logging
+import os
+
+# Set up logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+
+class SmartDuneExtractor:
+    """Credit-efficient Dune extractor with progress tracking and resume capability."""
+
+    def __init__(self, api_key: str, db_path: str = "orbt_dashboard.db"):
+        self.api_key = api_key
+        self.db_path = db_path
+        self.base_url = "https://api.dune.com/api/v1"
+        self.headers = {"x-dune-api-key": api_key}
+        self.conn = None
+        self.progress_file = "extraction_progress.json"
+
+        # Credit-efficient settings
+        self.batch_size = 5000  # Smaller batches
+        self.delay_between_batches = 3  # Longer delays (seconds)
+        self.delay_between_queries = 5  # Even longer between different queries
+        self.max_retries = 3
+        self.backoff_factor = 2
+
+    def load_progress(self) -> Dict:
+        """Load extraction progress from file."""
+        if os.path.exists(self.progress_file):
+            with open(self.progress_file, 'r') as f:
+                return json.load(f)
+        return {}
+
+    def save_progress(self, progress: Dict):
+        """Save extraction progress to file."""
+        with open(self.progress_file, 'w') as f:
+            json.dump(progress, f, indent=2)
+
+    def connect_db(self):
+        """Connect to SQLite database."""
+        self.conn = sqlite3.connect(self.db_path)
+        self.conn.row_factory = sqlite3.Row
+        logger.info(f"Connected to database: {self.db_path}")
+
+    def close_db(self):
+        """Close database connection."""
+        if self.conn:
+            self.conn.close()
+            logger.info("Database connection closed")
+
+    def init_metadata_table(self):
+        """Create metadata table to track queries."""
+        cursor = self.conn.cursor()
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS query_metadata (
+                query_id INTEGER PRIMARY KEY,
+                query_name TEXT,
+                table_name TEXT,
+                last_updated TIMESTAMP,
+                row_count INTEGER,
+                description TEXT,
+                extraction_status TEXT,
+                total_rows_available INTEGER
+            )
+        """)
+        self.conn.commit()
+
+    def estimate_credits(self, num_rows: int) -> int:
+        """
+        Estimate API credits needed for a given number of rows.
+        Based on Dune's pricing: ~1 credit per 1000 rows (approximate).
+        """
+        return max(1, num_rows // 1000)
+
+    def fetch_query_batch(self, query_id: int, offset: int = 0, limit: int = 5000) -> Optional[Dict[str, Any]]:
+        """
+        Fetch a batch of results from a Dune query with retry logic.
+
+        Args:
+            query_id: The Dune query ID
+            offset: Starting row offset
+            limit: Number of rows to fetch
+
+        Returns:
+            Dictionary containing query results and metadata, or None if failed
+        """
+        url = f"{self.base_url}/query/{query_id}/results"
+        params = {
+            "limit": limit,
+            "offset": offset
+        }
+
+        for attempt in range(self.max_retries):
+            try:
+                logger.info(f"  Fetching rows {offset:,} to {offset + limit:,}... (attempt {attempt + 1}/{self.max_retries})")
+
+                response = requests.get(url, headers=self.headers, params=params, timeout=30)
+
+                # Handle rate limiting
+                if response.status_code == 429:
+                    wait_time = self.backoff_factor ** attempt * 10
+                    logger.warning(f"  Rate limit hit. Waiting {wait_time}s before retry...")
+                    time.sleep(wait_time)
+                    continue
+
+                # Handle payment required (credit limit)
+                if response.status_code == 402:
+                    logger.error("  ✗ API credit limit reached! Cannot continue.")
+                    return None
+
+                response.raise_for_status()
+                data = response.json()
+
+                result = data.get('result', {})
+                rows = result.get('rows', [])
+
+                logger.info(f"  ✓ Fetched {len(rows):,} rows")
+                return data
+
+            except requests.exceptions.Timeout:
+                logger.warning(f"  Request timeout. Retrying...")
+                time.sleep(5)
+                continue
+
+            except requests.exceptions.RequestException as e:
+                logger.error(f"  Error: {e}")
+                if attempt < self.max_retries - 1:
+                    time.sleep(self.backoff_factor ** attempt * 5)
+                    continue
+                return None
+
+        return None
+
+    def get_query_row_count(self, query_id: int) -> int:
+        """Get the total number of rows available in a query."""
+        # Fetch just 1 row to get metadata
+        data = self.fetch_query_batch(query_id, offset=0, limit=1)
+        if data and 'result' in data:
+            metadata = data['result'].get('metadata', {})
+            # Some Dune queries include total_row_count in metadata
+            total_rows = metadata.get('total_row_count', 0)
+            if total_rows > 0:
+                return total_rows
+        return 0
+
+    def create_table_from_results(self, table_name: str, rows: List[Dict]) -> bool:
+        """Create a table in SQLite based on query results."""
+        if not rows:
+            logger.warning(f"No rows to create table {table_name}")
+            return False
+
+        first_row = rows[0]
+        columns = []
+
+        for key, value in first_row.items():
+            col_name = key.replace(' ', '_').replace('-', '_').lower()
+
+            # Handle complex types (lists, dicts) by converting to JSON TEXT
+            if isinstance(value, (list, dict)):
+                col_type = "TEXT"
+            elif isinstance(value, bool):
+                col_type = "BOOLEAN"
+            elif isinstance(value, int):
+                col_type = "INTEGER"
+            elif isinstance(value, float):
+                col_type = "REAL"
+            else:
+                col_type = "TEXT"
+
+            columns.append(f"{col_name} {col_type}")
+
+        columns.append("extracted_at TIMESTAMP")
+        columns.append("batch_offset INTEGER")
+
+        cursor = self.conn.cursor()
+
+        # Check if table exists
+        cursor.execute(f"SELECT name FROM sqlite_master WHERE type='table' AND name='{table_name}'")
+        table_exists = cursor.fetchone() is not None
+
+        if not table_exists:
+            create_sql = f"CREATE TABLE {table_name} ({', '.join(columns)})"
+            cursor.execute(create_sql)
+            self.conn.commit()
+            logger.info(f"  ✓ Created table: {table_name}")
+        else:
+            logger.info(f"  Table {table_name} already exists, appending data")
+
+        return True
+
+    def insert_batch(self, table_name: str, rows: List[Dict], offset: int) -> int:
+        """Insert a batch of results into the database."""
+        if not rows:
+            return 0
+
+        cursor = self.conn.cursor()
+        extracted_at = datetime.now().isoformat()
+        first_row = rows[0]
+
+        col_names = [key.replace(' ', '_').replace('-', '_').lower() for key in first_row.keys()]
+        col_names.extend(['extracted_at', 'batch_offset'])
+
+        placeholders = ', '.join(['?' for _ in col_names])
+        insert_sql = f"INSERT INTO {table_name} ({', '.join(col_names)}) VALUES ({placeholders})"
+
+        inserted = 0
+        for row in rows:
+            # Convert complex types to JSON strings
+            values = []
+            for key in first_row.keys():
+                val = row.get(key)
+                if isinstance(val, (list, dict)):
+                    values.append(json.dumps(val))
+                else:
+                    values.append(val)
+
+            values.extend([extracted_at, offset])
+            cursor.execute(insert_sql, values)
+            inserted += 1
+
+        self.conn.commit()
+        return inserted
+
+    def extract_query_incremental(self, query_id: int, query_name: str, table_name: str,
+                                   max_rows: int = 500000) -> bool:
+        """
+        Extract a query incrementally in batches with progress tracking.
+
+        Args:
+            query_id: Dune query ID
+            query_name: Human-readable name
+            table_name: SQLite table name
+            max_rows: Maximum rows to extract (safety limit)
+        """
+        logger.info(f"\n{'='*70}")
+        logger.info(f"Processing: {query_name} (ID: {query_id})")
+        logger.info(f"{'='*70}")
+
+        # Load progress
+        progress = self.load_progress()
+        query_key = str(query_id)
+
+        if query_key in progress:
+            last_offset = progress[query_key].get('last_offset', 0)
+            total_fetched = progress[query_key].get('total_fetched', 0)
+            logger.info(f"Resuming from offset {last_offset:,} ({total_fetched:,} rows already fetched)")
+        else:
+            last_offset = 0
+            total_fetched = 0
+            # Drop existing table if starting fresh
+            cursor = self.conn.cursor()
+            cursor.execute(f"DROP TABLE IF EXISTS {table_name}")
+            self.conn.commit()
+
+        offset = last_offset
+        total_inserted = total_fetched
+        has_more = True
+
+        while has_more and total_inserted < max_rows:
+            # Fetch batch
+            data = self.fetch_query_batch(query_id, offset, self.batch_size)
+
+            if not data:
+                logger.error(f"  Failed to fetch batch at offset {offset:,}")
+                break
+
+            rows = data.get('result', {}).get('rows', [])
+
+            if not rows:
+                logger.info(f"  No more data available")
+                has_more = False
+                break
+
+            # Create table on first batch
+            if offset == 0:
+                if not self.create_table_from_results(table_name, rows):
+                    return False
+
+            # Insert batch
+            inserted = self.insert_batch(table_name, rows, offset)
+            total_inserted += inserted
+
+            logger.info(f"  ✓ Inserted {inserted:,} rows (total: {total_inserted:,})")
+
+            # Save progress
+            progress[query_key] = {
+                'last_offset': offset + len(rows),
+                'total_fetched': total_inserted,
+                'last_updated': datetime.now().isoformat(),
+                'table_name': table_name,
+                'query_name': query_name
+            }
+            self.save_progress(progress)
+
+            # Check if we got less than batch_size (means no more data)
+            if len(rows) < self.batch_size:
+                logger.info(f"  Received {len(rows)} rows (less than batch size), assuming end of data")
+                has_more = False
+                break
+
+            # Move to next batch
+            offset += len(rows)
+
+            # Estimate credits used
+            estimated_credits = self.estimate_credits(total_inserted)
+            logger.info(f"  Estimated credits used so far: ~{estimated_credits}")
+
+            # Rate limiting delay
+            if has_more:
+                logger.info(f"  Waiting {self.delay_between_batches}s before next batch...")
+                time.sleep(self.delay_between_batches)
+
+        # Update metadata
+        cursor = self.conn.cursor()
+        status = "complete" if not has_more else "partial"
+        cursor.execute("""
+            INSERT OR REPLACE INTO query_metadata
+            (query_id, query_name, table_name, last_updated, row_count, extraction_status, description)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (query_id, query_name, table_name, datetime.now().isoformat(),
+              total_inserted, status, f"Extracted {total_inserted:,} rows"))
+        self.conn.commit()
+
+        logger.info(f"\n✓ Query {query_id} extraction {status}: {total_inserted:,} rows")
+        return True
+
+    def extract_specific_queries(self, queries: List[Dict[str, Any]]):
+        """Extract only specific queries (useful for completing partial extractions)."""
+        self.connect_db()
+        self.init_metadata_table()
+
+        total = len(queries)
+        successful = 0
+
+        logger.info(f"\n{'='*70}")
+        logger.info(f"Starting extraction of {total} queries")
+        logger.info(f"Batch size: {self.batch_size} rows")
+        logger.info(f"Delay between batches: {self.delay_between_batches}s")
+        logger.info(f"{'='*70}")
+
+        for i, query_info in enumerate(queries, 1):
+            query_id = query_info['id']
+            query_name = query_info.get('name', f"Query {query_id}")
+            table_name = query_info.get('table_name', f"query_{query_id}")
+
+            logger.info(f"\n[{i}/{total}] {query_name}")
+
+            if self.extract_query_incremental(query_id, query_name, table_name):
+                successful += 1
+
+            # Longer delay between different queries
+            if i < total:
+                logger.info(f"\nWaiting {self.delay_between_queries}s before next query...")
+                time.sleep(self.delay_between_queries)
+
+        self.close_db()
+
+        logger.info(f"\n{'='*70}")
+        logger.info(f"Extraction Summary")
+        logger.info(f"{'='*70}")
+        logger.info(f"Completed: {successful}/{total} queries")
+        logger.info(f"Database: {self.db_path}")
+        logger.info(f"Progress saved to: {self.progress_file}")
+        logger.info(f"{'='*70}\n")
+
+
+def main():
+    """Main function - extract only the incomplete queries."""
+
+    API_KEY = "02nKKz9z8jaskSCvXo6tidXsN2RAbLD0"
+    DB_PATH = "orbt_dashboard.db"
+
+    # Only extract the queries that had partial data or rate limiting issues
+    INCOMPLETE_QUERIES = [
+        {"id": 6523964, "name": "Query 6523964", "table_name": "query_6523964"},
+        {"id": 6523963, "name": "Total Wallet Tracked", "table_name": "total_wallet_tracked"},
+        {"id": 6523980, "name": "Query 6523980", "table_name": "query_6523980"},
+    ]
+
+    extractor = SmartDuneExtractor(api_key=API_KEY, db_path=DB_PATH)
+
+    print("\n" + "="*70)
+    print("SMART DUNE EXTRACTOR - Credit Efficient Mode")
+    print("="*70)
+    print("\nSettings:")
+    print(f"  Batch size: {extractor.batch_size:,} rows per request")
+    print(f"  Delay between batches: {extractor.delay_between_batches}s")
+    print(f"  Delay between queries: {extractor.delay_between_queries}s")
+    print(f"\nThis will extract {len(INCOMPLETE_QUERIES)} incomplete queries.")
+    print("Progress is saved after each batch - you can stop/resume anytime!")
+    print("="*70 + "\n")
+
+    input("Press Enter to start extraction...")
+
+    extractor.extract_specific_queries(INCOMPLETE_QUERIES)
+
+
+if __name__ == "__main__":
+    main()
